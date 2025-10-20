@@ -19,51 +19,79 @@ export async function POST(request: NextRequest) {
   try {
     const { document, tokens } = await request.json() as Payload;
 
-    // Create the Document
-    const createdDocument = await prisma.document.create({
-      data: {
-        title: document.title ?? null,
-        description: document.description ?? null,
-        url: document.url, // this one is required
-        datePosted: document.datePosted ?? null,
-        snippet: document.snippet ?? null,
-        num_tokens: document.num_tokens,
-      },
-    });
-
-    const tokenDocumentData = [];
-
-    for (const { token, frequency } of tokens) {
-    let existingToken = await prisma.token.findUnique({
-      where: { token },
-    });
-
-    if (!existingToken) {
-      try {
-        existingToken = await prisma.token.create({ data: { token } });
-      } catch (e) {
-        // Another request may have created it — try to fetch again
-        existingToken = await prisma.token.findUnique({ where: { token } });
-      }
+    // Validate required fields
+    if (!document.url || tokens.length === 0) {
+      return NextResponse.json({ error: 'URL and tokens are required' }, { status: 400 });
     }
 
-      if (!existingToken) {
-        throw new Error(`Token "${token}" could not be created or found.`);
-      }
-      tokenDocumentData.push({
-        tokenId: existingToken.id,
-        documentId: createdDocument.id,
-        frequency,
+    // Use transaction for atomicity and better performance
+    const result = await prisma.$transaction(async (tx) => {
+      // Create the Document
+      const createdDocument = await tx.document.create({
+        data: {
+          title: document.title ?? null,
+          description: document.description ?? null,
+          url: document.url,
+          datePosted: document.datePosted ?? null,
+          snippet: document.snippet ?? null,
+          num_tokens: document.num_tokens,
+        },
       });
-    }
 
-    // 4️⃣ Bulk create TokenDocument records
-    await prisma.tokenDocument.createMany({
-      data: tokenDocumentData,
-      skipDuplicates: true, // In case the composite key already exists
+      // Get all unique token strings
+      const uniqueTokens = [...new Set(tokens.map(t => t.token))];
+
+      // Fetch existing tokens in one query
+      const existingTokens = await tx.token.findMany({
+        where: { token: { in: uniqueTokens } },
+        select: { id: true, token: true }
+      });
+
+      const existingTokenMap = new Map(existingTokens.map(t => [t.token, t.id]));
+
+      // Find tokens that need to be created
+      const tokensToCreate = uniqueTokens.filter(token => !existingTokenMap.has(token));
+
+      // Bulk create new tokens if any
+      if (tokensToCreate.length > 0) {
+        await tx.token.createMany({
+          data: tokensToCreate.map(token => ({ token })),
+          skipDuplicates: true
+        });
+
+        // Fetch the newly created tokens
+        const newTokens = await tx.token.findMany({
+          where: { token: { in: tokensToCreate } },
+          select: { id: true, token: true }
+        });
+
+        // Add to map
+        newTokens.forEach(t => existingTokenMap.set(t.token, t.id));
+      }
+
+      // Build TokenDocument data
+      const tokenDocumentData = tokens.map(({ token, frequency }) => {
+        const tokenId = existingTokenMap.get(token);
+        if (!tokenId) {
+          throw new Error(`Token "${token}" not found after creation`);
+        }
+        return {
+          tokenId,
+          documentId: createdDocument.id,
+          frequency,
+        };
+      });
+
+      // Bulk create TokenDocument records
+      await tx.tokenDocument.createMany({
+        data: tokenDocumentData,
+        skipDuplicates: true,
+      });
+
+      return createdDocument.id;
     });
 
-    return NextResponse.json({ message: 'Success', documentId: createdDocument.id }, { status: 201 });
+    return NextResponse.json({ message: 'Success', documentId: result }, { status: 201 });
 
   } catch (error) {
     console.error('[POST /api/documents] Error:', error);
